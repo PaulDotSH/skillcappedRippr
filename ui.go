@@ -13,11 +13,10 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
-	"strconv"
 	"strings"
 )
 
@@ -100,43 +99,50 @@ const (
 )
 
 func Rip(vidID string) {
-	//Generate all ids from 1 to math.Pow10(strLength)-1
-	//They look like 00122, 01321 00003 etc
-	var builder strings.Builder
-	for i := 1; i < int(math.Pow10(strLength)); i++ {
+	var parts []string
+
+	for i := 0; i < int(math.Pow10(strLength)); i++ {
+		CurrentPartID = fmt.Sprintf("%05d", i)
 		UpdateRipInfo()
-		//Add the missing 0 to the ids
-		var tempBuilder strings.Builder
-		for j := 0; j < strLength-intLength(i); j++ {
-			tempBuilder.WriteByte('0')
-		}
-		tempBuilder.WriteString(strconv.Itoa(i))
 
-		CurrentPartID = tempBuilder.String()
-
-		partPath := path.Join("tmp", fmt.Sprintf("%v.ts", CurrentPartID))
-
+		partPath := filepath.Join("tmp", CurrentPartID+".ts")
 		status, err := DownloadFile(partPath, fmt.Sprintf("https://d13z5uuzt1wkbz.cloudfront.net/%v/HIDDEN4500-%v.ts", vidID, CurrentPartID))
 		if err != nil {
 			log.Fatalln("Error on downloading video, error", err.Error())
-			os.Exit(0)
 		}
 		if status != 200 {
-			log.Printf("Error on downloading part %v from video id %v, status %v", CurrentPartID, vidID, status)
 			os.Remove(partPath)
+			if i == 0 {
+				// Part 00000 may not exist on some videos; skip to 00001
+				continue
+			}
 			break
 		}
 
-		s, _ := filepath.Abs(partPath)
-		builder.WriteString(fmt.Sprintf("file '%v'\n", s))
+		abs, _ := filepath.Abs(partPath)
+		parts = append(parts, abs)
 	}
 
-	tsPath, _ := filepath.Abs(path.Join("tmp", "ts"))
-
-	os.WriteFile(tsPath, []byte(builder.String()), os.FileMode(0755))
+	// Binary-concatenate all TS segments into one file so ffmpeg sees a
+	// continuous stream (avoids PTS discontinuities from the concat demuxer).
+	catPath, _ := filepath.Abs(filepath.Join("tmp", "concat.ts"))
+	catFile, err := os.Create(catPath)
+	if err != nil {
+		log.Fatalln("Error creating concat file:", err)
+	}
+	for _, p := range parts {
+		f, err := os.Open(p)
+		if err != nil {
+			log.Printf("Warning: cannot open part %v: %v", p, err)
+			continue
+		}
+		io.Copy(catFile, f)
+		f.Close()
+	}
+	catFile.Close()
 
 	infoLabel.SetText("Converting video to mp4")
-	convertTs(tsPath, fmt.Sprintf("video_%v.mp4", vidID))
+	convertTs(catPath, fmt.Sprintf("video_%v.mp4", vidID))
 }
 
 func isFFMPEGInstalled() bool {
@@ -154,7 +160,9 @@ func isFFMPEGInstalled() bool {
 }
 
 func convertTs(tsPath, outputPath string) {
-	proc := exec.Command("ffmpeg", "-f", "concat", "-safe", "0", "-i", tsPath, "-c", "copy", outputPath)
+	// -bsf:a aac_adtstoasc converts AAC ADTS framing (native in TS) to raw AAC
+	// required by the MP4 container; without it audio stutters in many players.
+	proc := exec.Command("ffmpeg", "-y", "-i", tsPath, "-c", "copy", "-bsf:a", "aac_adtstoasc", outputPath)
 	var outb, errb bytes.Buffer
 	proc.Stdout = &outb
 	proc.Stderr = &errb
@@ -191,18 +199,28 @@ func DownloadFile(filepath string, url string) (int, error) {
 	return resp.StatusCode, err
 }
 
-func intLength(nr int) int {
-	c := 0
-	for nr != 0 {
-		nr = nr / 10
-		c++
+func GetVideoIDfromURL(rawURL string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	u, err := url.Parse(rawURL)
+	if err == nil && u.Host != "" {
+		// Use only the path, ignoring query string and fragment (?collection=... etc.)
+		segments := strings.Split(strings.TrimSuffix(u.Path, "/"), "/")
+		var parts []string
+		for _, s := range segments {
+			if s != "" {
+				parts = append(parts, s)
+			}
+		}
+		if len(parts) >= 2 {
+			return parts[len(parts)-2]
+		}
 	}
-	return c
-}
-
-func GetVideoIDfromURL(url string) string {
-	ret := strings.Split(url, "/")
-	return ret[len(ret)-2]
+	// Fallback: naive split
+	ret := strings.Split(rawURL, "/")
+	if len(ret) >= 2 {
+		return ret[len(ret)-2]
+	}
+	return ""
 }
 
 func main() {
