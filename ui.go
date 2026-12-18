@@ -64,7 +64,13 @@ var (
 )
 
 func UpdateRipInfo() {
-	infoLabel.SetText(fmt.Sprintf("Ripping video %v/%v with ID: %v\nPart %v/???", CurrentlyRippin, RipSize, RipVideoID, CurrentPartID))
+	setInfo(fmt.Sprintf("Ripping video %v/%v with ID: %v\nPart %v/???", CurrentlyRippin, RipSize, RipVideoID, CurrentPartID))
+}
+
+// setInfo updates the info label from any goroutine (Fyne requires UI
+// changes to happen on the main thread).
+func setInfo(text string) {
+	fyne.Do(func() { infoLabel.SetText(text) })
 }
 
 func exit() {
@@ -80,18 +86,26 @@ func RipQueue() {
 	}
 
 	progressBar.Start()
+	ripButton.Disable()
 	urls := strings.Split(ripEntry.Text, "\n")
-	RipSize = len(urls)
-	CurrentlyRippin = 0
-	for _, url := range urls {
-		RipVideoID = GetVideoIDfromURL(url)
-		CurrentlyRippin++
-		Rip(RipVideoID)
-		UpdateRipInfo()
-	}
-	infoLabel.SetText("RIPPIN' DONE!")
-	progressBar.Stop()
-	ripEntry.SetText("DONE!")
+	// Button callbacks run on the main thread, so rip in the background to
+	// keep the UI responsive.
+	go func() {
+		RipSize = len(urls)
+		CurrentlyRippin = 0
+		for _, url := range urls {
+			RipVideoID = GetVideoIDfromURL(url)
+			CurrentlyRippin++
+			Rip(RipVideoID)
+			UpdateRipInfo()
+		}
+		fyne.Do(func() {
+			infoLabel.SetText("RIPPIN' DONE!")
+			progressBar.Stop()
+			ripEntry.SetText("DONE!")
+			ripButton.Enable()
+		})
+	}()
 }
 
 const (
@@ -141,7 +155,7 @@ func Rip(vidID string) {
 	}
 	catFile.Close()
 
-	infoLabel.SetText("Converting video to mp4")
+	setInfo("Converting video to mp4")
 	convertTs(catPath, fmt.Sprintf("video_%v.mp4", vidID))
 }
 
